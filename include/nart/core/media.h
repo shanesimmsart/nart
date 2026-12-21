@@ -8,8 +8,10 @@
 #include "sampling.h"
 
 // EXPIERMENTAL
+#define HOMO 0
 #define BOUNDED 0
-#define PWC 0
+#define PWC 1
+#define PWC2 1
 
 struct DensityGrid {
     DensityGrid(uint8_t resolutionX, uint8_t resolutionY, uint8_t resolutionZ,
@@ -35,9 +37,12 @@ struct MajorantGrid {
 
     float LookUp(uint8_t x, uint8_t y, uint8_t z) const;
 
-    // TODO: GET WIDTH > 1 WORKING!!!
+#if HOMO
+    static constexpr uint8_t width = 1;
+#else
     // MajorantGrid is always 16^3
     static constexpr uint8_t width = 16;
+#endif
     static constexpr uint16_t size = width * width * width;
     static constexpr float invWidth = 1.f / static_cast<float>(width);
     std::array<float, size> majorants;
@@ -80,12 +85,6 @@ private:
     glm::ivec3 currentVoxel;
     bool done = false;
     static constexpr float rayBias = 0.0001f;
-
-    // TODO: Remove this
-    Ray pRay = Ray(glm::vec3(), glm::vec3());
-    glm::vec3 boundsMin;
-    glm::vec3 boundsMax;
-    glm::vec3 pEntering;
 };
 
 class PhaseFunction {
@@ -144,6 +143,8 @@ using MediumPtr = std::unique_ptr<Medium>;
 template <typename F>
 #if BOUNDED
 void SampleT_maj(float u, Ray ray, RNG& rng, float& weight, F callback) {
+#elif PWC2
+void SampleT_maj(float u, Ray ray, RNG& rng, float& weight, F callback) {
 #else
 void SampleT_maj(float u, Ray ray, RNG& rng, F callback) {
 #endif
@@ -166,7 +167,17 @@ void SampleT_maj(float u, Ray ray, RNG& rng, F callback) {
             continue;
         }
 
+#if !PWC2
         float tMin = seg.tMin;
+#else
+        // Physical distance
+        float t_physical = seg.tMin;
+        float tMin_physical = seg.tMin;
+        float tMax_physical = seg.tMax;
+        // Distance in optical depth space
+        float tMin_ods = 0.f;
+        float tMax_ods = (seg.tMax - seg.tMin) * seg.sigma_maj;
+#endif
 
         while (true) {
             // Attempt to sample within segment
@@ -176,17 +187,33 @@ void SampleT_maj(float u, Ray ray, RNG& rng, F callback) {
             float t = tMin + SampleExponentialDecayBounded(rng.UniformFloat(), seg.sigma_maj,
                       seg.tMin, tExtend);
             weight *= 1.f - glm::exp(-seg.sigma_maj * (tExtend - seg.tMin));
+#elif PWC2
+            float tExtend_ods = ((seg.tMax - seg.tMin) + 0.1f) * seg.sigma_maj;
+            // sigma_maj == 1 in optical depth space
+            float t_ods = tMin_ods + SampleExponentialDecayBounded(rng.UniformFloat(), 1.f,
+                      0.f, tExtend_ods);
+            weight *= 1.f - glm::exp(-tExtend_ods);
 #else
             float t = tMin +
                       SampleExponentialDecay(rng.UniformFloat(), seg.sigma_maj);
 #endif
+
+#if !PWC2
             // u = rng.UniformFloat();
             if (t < seg.tMax) {
                 // Check for a real scattering event
                 // True means null scattering, keep going
                 glm::vec3 p = ray.o + (ray.d * t);
+#else
+            if (t_ods < tMax_ods) {
+                // Check for a real scattering event
+                // True means null scattering, keep going
+                t_physical = tMin_physical + (t_ods / seg.sigma_maj);
+                glm::vec3 p = ray.o + (ray.d * t_physical);
+#endif
                 MediumProperties mp;
 
+// TODO: CONTINUE FROM HERE
 #if PWC
                 if (!ray.medium->SampleMedium(p, mp, seg.sigma_maj)) {
 #else
@@ -199,7 +226,11 @@ void SampleT_maj(float u, Ray ray, RNG& rng, F callback) {
 
                 if (!callback(p, mp, T_maj, seg.sigma_maj)) {
                     // Real scattering event
+#if PWC2
+                    float dt = t_physical - tMin_physical;
+#else
                     float dt = t - tMin;
+#endif
                     T_maj *= glm::exp(-seg.sigma_maj * dt);
                     done = true;
                     break;
@@ -207,7 +238,12 @@ void SampleT_maj(float u, Ray ray, RNG& rng, F callback) {
 
                 // If we keep going, start sampling from current point
                 T_maj = 1.f;
+#if PWC2
+                tMin_physical = t_physical;
+                tMin_ods = t_ods;
+#else
                 tMin = t;
+#endif
             }
 
             else {
@@ -216,6 +252,12 @@ void SampleT_maj(float u, Ray ray, RNG& rng, F callback) {
 #if BOUNDED
                 float pPhysical = glm::exp(-seg.sigma_maj * seg.tMax);
                 float pBiased = pPhysical - glm::exp(-seg.sigma_maj * tExtend);
+                if (pBiased > 0.f) {
+                    weight *= pPhysical / pBiased;
+                }
+#elif PWC2
+                float pPhysical = glm::exp(-tMax_ods);
+                float pBiased = pPhysical - glm::exp(-tExtend_ods);
                 if (pBiased > 0.f) {
                     weight *= pPhysical / pBiased;
                 }
