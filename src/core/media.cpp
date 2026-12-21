@@ -2,7 +2,7 @@
 
 // EXPERIMENTAL
 #define HOMO 0
-#define PWC 0
+#define PWC 1
 
 float DensityGrid::LookUp(uint8_t x, uint8_t y, uint8_t z) const {
     uint32_t index = (resolutionX * resolutionY * z) + (resolutionX * y) + x;
